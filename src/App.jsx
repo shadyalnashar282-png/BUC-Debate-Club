@@ -51,16 +51,27 @@ function App() {
   const [applicationOpen, setApplicationOpen] = useState(false);
 
   const [application, setApplication] = useState({
-    full_name: '',
+    full_name: null,
     email: '',
     phone: '',
-    student_id: '',
-    faculty: '',
-    academic_year: '',
+    student_id: null,
+    faculty: null,
+    academic_year: null,
     motivation: ''
   });
   const [submitting, setSubmitting] = useState(false);
   const [formMessage, setFormMessage] = useState(null);
+
+  const [authUser, setAuthUser] = useState(null);
+  const [authMode, setAuthMode] = useState('login');
+  const [authForm, setAuthForm] = useState({
+    full_name: null,
+    email: '',
+    password: '',
+    student_id: null,
+    faculty: null,
+    academic_year: ''
+  });
 
   const [lang, setLang] = useState(() => {
     try {
@@ -77,7 +88,9 @@ function App() {
     document.documentElement.dir = isAr ? 'rtl' : 'ltr';
     try {
       localStorage.setItem('buc-debate-language', lang);
-    } catch {}
+    } catch (error) {
+      console.warn('Could not persist preference:', error);
+    }
   }, [lang, isAr]);
 
 
@@ -86,8 +99,30 @@ function App() {
     document.documentElement.style.colorScheme = theme;
     try {
       localStorage.setItem('buc-debate-theme', theme);
-    } catch {}
+    } catch (error) {
+      console.warn('Could not persist preference:', error);
+    }
   }, [theme]);
+
+  useEffect(() => {
+    let mounted = true;
+
+    supabase.auth.getSession().then(({ data, error }) => {
+      if (error) console.error('Session restore error:', error);
+      if (mounted) setAuthUser(data?.session?.user ?? null);
+    });
+
+    const { data: authListener } = supabase.auth.onAuthStateChange(
+      (_event, session) => {
+        setAuthUser(session?.user ?? null);
+      }
+    );
+
+    return () => {
+      mounted = false;
+      authListener.subscription.unsubscribe();
+    };
+  }, []);
 
   useEffect(() => {
     if (!applicationOpen) return;
@@ -109,25 +144,150 @@ function App() {
     setApplication(current => ({ ...current, [name]: value }));
   };
 
-  const handleApplicationSubmit = async (event) => {
+  const handleAuthChange = (event) => {
+    const { name, value } = event.target;
+    setAuthForm(current => ({ ...current, [name]: value }));
+  };
+
+  const handleAuthSubmit = async (event) => {
     event.preventDefault();
     setFormMessage(null);
     setSubmitting(true);
 
     try {
-      const payload = {
-        full_name: application.full_name.trim(),
-        email: application.email.trim(),
-        phone: application.phone.trim() || null,
-        student_id: application.student_id.trim() || null,
-        faculty: application.faculty.trim() || null,
-        academic_year: application.academic_year.trim() || null,
-        motivation: application.motivation.trim() || null
-      };
+      const email = authForm.email.trim().toLowerCase();
 
-      const { error } = await supabase
-        .from('membership_applications')
-        .insert(payload);
+      if (authMode === 'signup') {
+        const { data, error } = await supabase.auth.signUp({
+          email,
+          password: authForm.password,
+          options: {
+            data: {
+              full_name: authForm.full_name.trim(),
+              student_id: authForm.student_id.trim(),
+              faculty: authForm.faculty.trim(),
+              academic_year: authForm.academic_year.trim()
+            },
+            emailRedirectTo: window.location.origin
+          }
+        });
+
+        if (error) throw error;
+
+        if (data.session) {
+          setAuthUser(data.user);
+          setFormMessage({
+            type: 'success',
+            text: isAr
+              ? 'تم إنشاء الحساب بنجاح.'
+              : 'Your account has been created successfully.'
+          });
+        } else {
+          setAuthMode('login');
+          setFormMessage({
+            type: 'success',
+            text: isAr
+              ? 'تم إنشاء الحساب. راجع بريدك الإلكتروني واضغط رابط التأكيد قبل تسجيل الدخول.'
+              : 'Account created. Check your email and confirm your address before signing in.'
+          });
+        }
+      } else {
+        const { data, error } = await supabase.auth.signInWithPassword({
+          email,
+          password: authForm.password
+        });
+
+        if (error) throw error;
+
+        setAuthUser(data.user);
+        setFormMessage({
+          type: 'success',
+          text: isAr ? 'تم تسجيل الدخول بنجاح.' : 'Signed in successfully.'
+        });
+      }
+    } catch (error) {
+      console.error('Authentication error:', error);
+
+      const errorText = String(error?.message || '').toLowerCase();
+      let message = isAr
+        ? 'تعذر إتمام العملية. راجع البيانات وحاول مرة أخرى.'
+        : 'Could not complete the request. Check your details and try again.';
+
+      if (authMode === 'signup' && (
+        errorText.includes('duplicate key') ||
+        errorText.includes('profiles_student_id_key') ||
+        errorText.includes('student_id')
+      )) {
+        message = isAr
+          ? 'الرقم الجامعي مستخدم بالفعل. راجع الرقم أو تواصل مع إدارة النادي.'
+          : 'This university ID is already registered. Check the ID or contact the club team.';
+      } else if (
+        errorText.includes('already registered') ||
+        errorText.includes('user already exists')
+      ) {
+        message = isAr
+          ? 'هذا البريد الإلكتروني مسجل بالفعل. حاول تسجيل الدخول.'
+          : 'This email is already registered. Try signing in.';
+      } else if (
+        errorText.includes('email not confirmed')
+      ) {
+        message = isAr
+          ? 'يجب تأكيد البريد الإلكتروني من الرابط المرسل إليك.'
+          : 'Please confirm your email using the link we sent you.';
+      }
+
+      setFormMessage({ type: 'error', text: message });
+    } finally {
+      setSubmitting(false);
+    }
+  };
+
+  const handleSignOut = async () => {
+    setSubmitting(true);
+    setFormMessage(null);
+
+    const { error } = await supabase.auth.signOut();
+
+    if (error) {
+      console.error('Sign out error:', error);
+      setFormMessage({
+        type: 'error',
+        text: isAr ? 'تعذر تسجيل الخروج.' : 'Could not sign out.'
+      });
+    } else {
+      setAuthUser(null);
+      setAuthMode('login');
+      setFormMessage(null);
+    }
+
+    setSubmitting(false);
+  };
+
+  const handleApplicationSubmit = async (event) => {
+    event.preventDefault();
+    setFormMessage(null);
+
+    if (!authUser?.email_confirmed_at) {
+      setFormMessage({
+        type: 'error',
+        text: isAr
+          ? 'يجب تأكيد بريدك الإلكتروني أولًا.'
+          : 'Please confirm your email address before applying.'
+      });
+      return;
+    }
+
+    setSubmitting(true);
+
+    try {
+      const { error } = await supabase.rpc('submit_membership_application', {
+        p_full_name: (application.full_name ?? authUser.user_metadata?.full_name ?? '').trim(),
+        p_phone: application.phone.trim() || null,
+        p_student_id: (application.student_id ?? authUser.user_metadata?.student_id ?? '').trim() || null,
+        p_faculty: (application.faculty ?? authUser.user_metadata?.faculty ?? '').trim() || null,
+        p_academic_year: (application.academic_year ?? authUser.user_metadata?.academic_year ?? '').trim() || null,
+        p_motivation: application.motivation.trim() || null
+      });
 
       if (error) throw error;
 
@@ -137,7 +297,7 @@ function App() {
         phone: '',
         student_id: '',
         faculty: '',
-        academic_year: '',
+        academic_year: null,
         motivation: ''
       });
 
@@ -152,15 +312,13 @@ function App() {
       setFormMessage({
         type: 'error',
         text: isAr
-          ? 'تعذر إرسال الطلب حاليًا. حاول مرة أخرى بعد قليل.'
-          : 'We could not submit your application. Please try again.'
+          ? 'تعذر إرسال الطلب. ربما لديك طلب معلّق بالفعل أو أن بياناتك تحتاج إلى مراجعة.'
+          : 'We could not submit your application. You may already have a pending application or need to review your details.'
       });
     } finally {
       setSubmitting(false);
     }
   };
-
-  const toggleTheme = () => setTheme(current => current === 'dark' ? 'light' : 'dark');
 
   const closeMenu = () => setMenuOpen(false);
 
@@ -389,57 +547,237 @@ function App() {
                   </p>
                 </div>
 
-                <form className="membership-form" onSubmit={handleApplicationSubmit}>
-            <div className="membership-form-grid">
-              <label>
-                {isAr ? 'الاسم بالكامل' : 'Full name'} *
-                <input name="full_name" value={application.full_name} onChange={handleApplicationChange} required maxLength={120} autoComplete="name" />
-              </label>
+                <div className="membership-form">
+                  {!authUser ? (
+                    <form onSubmit={handleAuthSubmit}>
+                      {authMode === 'signup' && (
+                        <label>
+                          {isAr ? 'الاسم بالكامل' : 'Full name'} *
+                          <input
+                            name="full_name"
+                            value={authForm.full_name}
+                            onChange={handleAuthChange}
+                            required
+                            maxLength={120}
+                            autoComplete="name"
+                          />
+                        </label>
+                      )}
 
-              <label>
-                {isAr ? 'البريد الإلكتروني' : 'Email address'} *
-                <input name="email" type="email" value={application.email} onChange={handleApplicationChange} required maxLength={254} autoComplete="email" />
-              </label>
+                      {authMode === 'signup' && (
+                        <>
+                          <label>
+                            {isAr ? 'الرقم الجامعي' : 'University ID'} *
+                            <input
+                              name="student_id"
+                              value={authForm.student_id}
+                              onChange={handleAuthChange}
+                              required
+                              maxLength={60}
+                            />
+                          </label>
 
-              <label>
-                {isAr ? 'رقم الهاتف' : 'Phone number'}
-                <input name="phone" type="tel" value={application.phone} onChange={handleApplicationChange} maxLength={30} autoComplete="tel" />
-              </label>
+                          <label>
+                            {isAr ? 'الكلية' : 'Faculty'} *
+                            <input
+                              name="faculty"
+                              value={authForm.faculty}
+                              onChange={handleAuthChange}
+                              required
+                              maxLength={120}
+                            />
+                          </label>
 
-              <label>
-                {isAr ? 'الرقم الجامعي' : 'Student ID'}
-                <input name="student_id" value={application.student_id} onChange={handleApplicationChange} maxLength={60} />
-              </label>
+                          <label>
+                            {isAr ? 'السنة الدراسية' : 'Academic Year'} *
+                            <input
+                              name="academic_year"
+                              value={authForm.academic_year}
+                              onChange={handleAuthChange}
+                              required
+                              maxLength={60}
+                            />
+                          </label>
+                        </>
+                      )}
 
-              <label>
-                {isAr ? 'الكلية' : 'Faculty'}
-                <input name="faculty" value={application.faculty} onChange={handleApplicationChange} maxLength={120} />
-              </label>
+                      <label>
+                        {isAr ? 'البريد الإلكتروني' : 'Email address'} *
+                        <input
+                          name="email"
+                          type="email"
+                          value={authForm.email}
+                          onChange={handleAuthChange}
+                          required
+                          maxLength={254}
+                          autoComplete="email"
+                        />
+                      </label>
 
-              <label>
-                {isAr ? 'السنة الدراسية' : 'Academic year'}
-                <input name="academic_year" value={application.academic_year} onChange={handleApplicationChange} maxLength={60} />
-              </label>
+                      <label>
+                        {isAr ? 'كلمة المرور' : 'Password'} *
+                        <input
+                          name="password"
+                          type="password"
+                          value={authForm.password}
+                          onChange={handleAuthChange}
+                          required
+                          minLength={8}
+                          autoComplete={authMode === 'signup' ? 'new-password' : 'current-password'}
+                        />
+                      </label>
 
-              <label className="membership-full-width">
-                {isAr ? 'لماذا تريد الانضمام إلى النادي؟' : 'Why do you want to join the club?'}
-                <textarea name="motivation" value={application.motivation} onChange={handleApplicationChange} rows={4} maxLength={1500} />
-              </label>
-            </div>
+                      <button
+                        className="button button-gold membership-submit"
+                        type="submit"
+                        disabled={submitting}
+                      >
+                        {submitting
+                          ? (isAr ? 'جارٍ التنفيذ...' : 'Please wait...')
+                          : authMode === 'signup'
+                            ? (isAr ? 'إنشاء حساب' : 'Create Account')
+                            : (isAr ? 'تسجيل الدخول' : 'Sign In')}
+                        <ArrowUpRight size={18} />
+                      </button>
 
-            <button className="button button-gold membership-submit" type="submit" disabled={submitting}>
-              {submitting
-                ? (isAr ? 'جارٍ إرسال الطلب...' : 'Submitting...')
-                : (isAr ? 'إرسال طلب العضوية' : 'Submit Membership Application')}
-              <ArrowUpRight size={18} />
-            </button>
+                      <button
+                        className="text-link"
+                        type="button"
+                        onClick={() => {
+                          setAuthMode(current => current === 'signup' ? 'login' : 'signup');
+                          setFormMessage(null);
+                        }}
+                      >
+                        {authMode === 'signup'
+                          ? (isAr ? 'لديك حساب بالفعل؟ سجّل الدخول' : 'Already have an account? Sign in')
+                          : (isAr ? 'ليس لديك حساب؟ أنشئ حسابًا جديدًا' : 'New here? Create an account')}
+                      </button>
+                    </form>
+                  ) : !authUser.email_confirmed_at ? (
+                    <div className="membership-auth-notice">
+                      <h4>{isAr ? 'تأكيد البريد الإلكتروني مطلوب' : 'Email confirmation required'}</h4>
+                      <p>
+                        {isAr
+                          ? `أرسلنا رابط تأكيد إلى ${authUser.email || ''}. افتح بريدك واضغط على الرابط، ثم سجّل الدخول.`
+                          : `A confirmation link was sent to ${authUser.email || 'your email'}. Open your inbox, confirm your address, then sign in.`}
+                      </p>
+                      <button
+                        className="button button-outline membership-submit"
+                        type="button"
+                        onClick={handleSignOut}
+                        disabled={submitting}
+                      >
+                        {isAr ? 'تسجيل الخروج' : 'Sign Out'}
+                      </button>
+                    </div>
+                  ) : (
+                    <>
+                      <div className="membership-auth-notice">
+                        <p>
+                          {isAr ? 'تم تسجيل الدخول بالبريد المؤكد:' : 'Signed in with verified email:'}
+                          <strong> {authUser.email}</strong>
+                        </p>
+                        <button
+                          className="text-link"
+                          type="button"
+                          onClick={handleSignOut}
+                          disabled={submitting}
+                        >
+                          {isAr ? 'تسجيل الخروج' : 'Sign Out'}
+                        </button>
+                      </div>
 
-            {formMessage && (
-              <p className={`membership-message ${formMessage.type}`} role="status">
-                {formMessage.text}
-              </p>
-            )}
-                </form>
+                      <form onSubmit={handleApplicationSubmit}>
+                        <div className="membership-form-grid">
+                          <label>
+                            {isAr ? 'الاسم بالكامل' : 'Full name'} *
+                            <input
+                              name="full_name"
+                              value={application.full_name ?? authUser.user_metadata?.full_name ?? ''}
+                              onChange={handleApplicationChange}
+                              required
+                              maxLength={120}
+                              autoComplete="name"
+                            />
+                          </label>
+
+                          <label>
+                            {isAr ? 'رقم الهاتف' : 'Phone number'}
+                            <input
+                              name="phone"
+                              type="tel"
+                              value={application.phone}
+                              onChange={handleApplicationChange}
+                              maxLength={30}
+                              autoComplete="tel"
+                            />
+                          </label>
+
+                          <label>
+                            {isAr ? 'الرقم الجامعي' : 'Student ID'}
+                            <input
+                              name="student_id"
+                              value={application.student_id ?? authUser.user_metadata?.student_id ?? ''}
+                              onChange={handleApplicationChange}
+                              maxLength={60}
+
+                              required/>
+                          </label>
+
+                          <label>
+                            {isAr ? 'الكلية' : 'Faculty'}
+                            <input
+                              name="faculty"
+                              value={application.faculty ?? authUser.user_metadata?.faculty ?? ''}
+                              onChange={handleApplicationChange}
+                              maxLength={120}
+
+                              required/>
+                          </label>
+
+                          <label>
+                            {isAr ? 'السنة الدراسية' : 'Academic year'}
+                            <input
+                              name="academic_year"
+                              value={application.academic_year ?? authUser.user_metadata?.academic_year ?? ''}
+                              onChange={handleApplicationChange}
+                              maxLength={60}
+
+                              required/>
+                          </label>
+
+                          <label className="membership-full-width">
+                            {isAr ? 'لماذا تريد الانضمام إلى النادي؟' : 'Why do you want to join the club?'}
+                            <textarea
+                              name="motivation"
+                              value={application.motivation}
+                              onChange={handleApplicationChange}
+                              rows={4}
+                              maxLength={1500}
+                            />
+                          </label>
+                        </div>
+
+                        <button
+                          className="button button-gold membership-submit"
+                          type="submit"
+                          disabled={submitting}
+                        >
+                          {submitting
+                            ? (isAr ? 'جارٍ إرسال الطلب...' : 'Submitting...')
+                            : (isAr ? 'إرسال طلب العضوية' : 'Submit Membership Application')}
+                          <ArrowUpRight size={18} />
+                        </button>
+                      </form>
+                    </>
+                  )}
+
+                  {formMessage && (
+                    <p className={`membership-message ${formMessage.type}`} role="status">
+                      {formMessage.text}
+                    </p>
+                  )}
+                </div>
               </section>
             </div>
           )}
